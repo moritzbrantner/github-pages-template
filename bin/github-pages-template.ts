@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { cp, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { constants, copyFile, lstat, mkdir, readFile, readdir, rm, rmdir, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { translate } from "../src/site-localization.js";
 import {
@@ -18,20 +18,6 @@ import {
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const managedBy = "@moritzbrantner/github-pages-template";
-const coreManagedPaths = [
-  "assets/site.css",
-  "assets/site-runtime.js",
-  "assets/site-preferences.js",
-  "assets/site-localization.js",
-  "assets/evidence-source.js",
-  "stats/index.html",
-  "evidence/index.html",
-  "preferences/index.html",
-  "project-pages.json",
-  "agent.json",
-];
-const reservedCopyPaths = new Set([...coreManagedPaths, "index.html"]);
-
 const [, , command, ...rawArgs] = process.argv;
 if (command !== "build") {
   fail("Usage: github-pages-template build --config <file> --out <dir> [--augment]");
@@ -48,63 +34,42 @@ const outDir = resolve(args.out);
 const config = JSON.parse(await readFile(configPath, "utf8"));
 validateConfig(config);
 
-const previous = args.augment ? await readPreviousManifest(outDir) : null;
-const copies = await prepareCopyEntries(config.copy ?? [], {
-  configDir,
-  outDir,
-  augment: args.augment,
-  previousManagedPaths: previous?.managedPaths ?? [],
-});
+const mode = args.augment ? "augment" : "full";
+const pages = new Map([
+  ["stats/index.html", renderPage(config, "stats")],
+  ["evidence/index.html", renderPage(config, "evidence")],
+  ["preferences/index.html", renderPage(config, "preferences")],
+  ["agent.json", `${JSON.stringify(renderAgentManifest(config, mode), null, 2)}\n`],
+]);
+if (!args.augment) pages.set("index.html", renderPage(config, "overview"));
+
+const plan = await planOutputs(config.copy ?? []);
+pages.set("project-pages.json", `${JSON.stringify({
+  schemaVersion: 1,
+  managedBy,
+  mode,
+  generatedFrom: config.project.repository,
+  managedPaths: [...plan.files].sort(),
+  managedDirectories: [...plan.directories].sort(),
+  config,
+}, null, 2)}\n`);
 
 if (args.augment) {
-  await cleanupPreviousManagedOutputs(outDir, previous?.managedPaths ?? []);
+  await prepareAugment(plan);
 } else {
+  checkCopyInputs(plan);
   await rm(outDir, { recursive: true, force: true });
 }
-await mkdir(resolve(outDir, "assets"), { recursive: true });
-await mkdir(resolve(outDir, "stats"), { recursive: true });
-await mkdir(resolve(outDir, "evidence"), { recursive: true });
-await mkdir(resolve(outDir, "preferences"), { recursive: true });
 
-await cp(resolve(packageRoot, "src/site.css"), resolve(outDir, "assets/site.css"));
-await cp(resolve(packageRoot, "build/src/site-runtime.js"), resolve(outDir, "assets/site-runtime.js"));
-await cp(resolve(packageRoot, "build/src/site-preferences.js"), resolve(outDir, "assets/site-preferences.js"));
-await cp(resolve(packageRoot, "build/src/site-localization.js"), resolve(outDir, "assets/site-localization.js"));
-await cp(resolve(packageRoot, "build/src/evidence-source.js"), resolve(outDir, "assets/evidence-source.js"));
-
-const managedPaths = new Set(coreManagedPaths);
-if (!args.augment) managedPaths.add("index.html");
-for (const entry of copies) {
-  await mkdir(dirname(entry.destination), { recursive: true });
-  await cp(entry.source, entry.destination, { recursive: true });
-  managedPaths.add(entry.relativeDestination);
+const parents = new Set([...plan.files].map((path) => dirname(resolve(outDir, path))));
+for (const path of plan.directories) parents.add(resolve(outDir, path));
+for (const path of parents) await mkdir(path, { recursive: true });
+for (const [path, source] of plan.copies) {
+  await copyFile(source, resolve(outDir, path), constants.COPYFILE_EXCL);
 }
-
-if (!args.augment) {
-  await writeFile(resolve(outDir, "index.html"), renderPage(config, "overview"));
+for (const [path, content] of pages) {
+  await writeFile(resolve(outDir, path), content, { flag: "wx" });
 }
-await writeFile(resolve(outDir, "stats/index.html"), renderPage(config, "stats"));
-await writeFile(resolve(outDir, "evidence/index.html"), renderPage(config, "evidence"));
-await writeFile(resolve(outDir, "preferences/index.html"), renderPage(config, "preferences"));
-await writeFile(
-  resolve(outDir, "project-pages.json"),
-  `${JSON.stringify(
-    {
-      schemaVersion: 1,
-      managedBy,
-      mode: args.augment ? "augment" : "full",
-      generatedFrom: config.project.repository,
-      managedPaths: [...managedPaths].sort(),
-      config,
-    },
-    null,
-    2,
-  )}\n`,
-);
-await writeFile(
-  resolve(outDir, "agent.json"),
-  `${JSON.stringify(renderAgentManifest(config, args.augment ? "augment" : "full"), null, 2)}\n`,
-);
 
 type CliArguments = {
   augment: boolean;
@@ -264,7 +229,7 @@ function validatePreferences(config: any): void {
   }
 }
 
-async function readPreviousManifest(outDir: string): Promise<any | null> {
+async function readPreviousManifest(outDir: string) {
   const manifestPath = resolve(outDir, "project-pages.json");
   let manifest;
   try {
@@ -278,76 +243,151 @@ async function readPreviousManifest(outDir: string): Promise<any | null> {
     );
   }
 
-  if (!isTemplateManifest(manifest)) {
-    fail(
-      "Cannot safely augment because existing project-pages.json is not recognized as github-pages-template output.",
-    );
+  const legacy = manifest?.managedBy === undefined && manifest?.managedPaths === undefined;
+  if (
+    manifest?.schemaVersion !== 1 ||
+    manifest.generatedFrom !== config.project.repository ||
+    manifest.config?.project?.repository !== manifest.generatedFrom ||
+    (!legacy && manifest.managedBy !== managedBy)
+  ) {
+    fail("Cannot safely augment because project-pages.json is not template output for this repository.");
   }
 
-  const recordedPaths = Array.isArray(manifest.managedPaths)
-    ? manifest.managedPaths
-    : coreManagedPaths;
+  // Before ownership lists, these were the only files every build generated.
+  const legacyFiles = [
+    "assets/site.css", "assets/site-runtime.js", "assets/evidence-source.js",
+    "stats/index.html", "evidence/index.html", "project-pages.json",
+  ];
+  function paths(values: unknown): string[] {
+    if (!Array.isArray(values)) fail("Invalid ownership list in project-pages.json.");
+    return values.map((path) => resolveManagedOutputPath(outDir, path, "previous managed output").relativePath);
+  }
   return {
-    manifest,
-    managedPaths: recordedPaths.map((path: string) =>
-      resolveManagedOutputPath(outDir, path, "previous managed output").relativePath,
-    ),
+    managedPaths: paths(legacy ? legacyFiles : manifest.managedPaths),
+    managedDirectories: paths(legacy ? [] : manifest.managedDirectories ?? []),
   };
 }
 
-function isTemplateManifest(manifest: any): boolean {
-  if (manifest?.managedBy === managedBy) return true;
-  return (
-    manifest?.schemaVersion === 1 &&
-    typeof manifest?.generatedFrom === "string" &&
-    manifest?.config?.project?.repository === manifest.generatedFrom
-  );
-}
+type CopyEntry = { from: string; to: string };
+type OutputPlan = {
+  files: Set<string>;
+  directories: Set<string>;
+  copies: Map<string, string>;
+};
 
-async function prepareCopyEntries(entries: any[], options: any): Promise<any[]> {
-  const prepared: any[] = [];
+async function planOutputs(entries: CopyEntry[]): Promise<OutputPlan> {
+  const files = new Set([...pages.keys(), "project-pages.json"]);
+  const directories = new Set<string>();
+  const copies = new Map<string, string>();
+
+  // Inspect the entire copy tree before cleanup. Copy only these exact files.
+  async function include(source: string, path: string): Promise<void> {
+    const info = await inspect(source);
+    if (!info) fail(`copy.from '${source}' does not exist.`);
+    if (files.has(path) || directories.has(path) || path === "index.html") {
+      fail(`copy.to '${path}' conflicts with another output.`);
+    }
+    if (info.isDirectory()) {
+      directories.add(path);
+      for (const name of await readdir(source)) {
+        await include(resolve(source, name), `${path}/${name}`);
+      }
+    } else if (info.isFile()) {
+      files.add(path);
+      copies.set(path, source);
+    } else {
+      fail(`copy.from '${source}' must be a regular file or directory.`);
+    }
+  }
+
+  await include(resolve(packageRoot, "src/site.css"), "assets/site.css");
+  for (const name of ["site-runtime", "site-preferences", "site-localization", "evidence-source"]) {
+    await include(resolve(packageRoot, `build/src/${name}.js`), `assets/${name}.js`);
+  }
+
   for (const entry of entries) {
     if (!entry?.from || !entry?.to) fail("Each copy entry needs from and to.");
-    const destination = resolveManagedOutputPath(options.outDir, entry.to, "copy.to");
-    if (reservedCopyPaths.has(destination.relativePath)) {
-      fail(`copy.to '${entry.to}' conflicts with a github-pages-template owned output.`);
-    }
-
-    const source = resolve(options.configDir, entry.from);
-    try {
-      await lstat(source);
-    } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") {
-        fail(`copy.from '${entry.from}' does not exist.`);
-      }
-      throw error;
-    }
-
-    if (options.augment && (await pathExists(destination.absolutePath))) {
-      const previouslyManaged = options.previousManagedPaths.some((managedPath: string) =>
-        isSameOrNestedPath(destination.relativePath, managedPath),
-      );
-      if (!previouslyManaged) {
-        fail(
-          `copy.to '${entry.to}' already exists and is not recorded as template-owned; refusing to overwrite consumer output.`,
-        );
-      }
-    }
-
-    prepared.push({
-      source,
-      destination: destination.absolutePath,
-      relativeDestination: destination.relativePath,
-    });
+    const path = resolveManagedOutputPath(outDir, entry.to, "copy.to").relativePath;
+    await include(resolve(configDir, entry.from), path);
   }
-  return prepared;
+  for (const path of [...files, ...directories]) {
+    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent)) {
+      if (files.has(parent) || parent === "index.html") {
+        fail(`Output '${path}' conflicts with file '${parent}'.`);
+      }
+    }
+  }
+  return { files, directories, copies };
 }
 
-async function cleanupPreviousManagedOutputs(outDir: string, managedPaths: string[]): Promise<void> {
-  for (const path of managedPaths) {
-    if (path === "index.html") continue;
-    const managed = resolveManagedOutputPath(outDir, path, "previous managed output");
-    await rm(managed.absolutePath, { recursive: true, force: true });
+async function inspect(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (isNodeError(error) && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+// A full build clears the output tree. Augmentation removes only old files.
+function checkCopyInputs(plan: OutputPlan, oldFiles?: Set<string>): void {
+  for (const source of plan.copies.values()) {
+    const path = relative(outDir, source);
+    if (path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) continue;
+    if (!oldFiles || oldFiles.has(path.split(sep).join("/"))) {
+      fail(`Output cleanup would remove copy input '${source}'.`);
+    }
+  }
+}
+
+async function prepareAugment(plan: OutputPlan): Promise<void> {
+  const root = await inspect(outDir);
+  if (root && !root.isDirectory()) fail("Augment output must be a directory.");
+  const previous = await readPreviousManifest(outDir);
+  const oldFiles = new Set<string>(previous?.managedPaths ?? []);
+  oldFiles.delete("index.html");
+  checkCopyInputs(plan, oldFiles);
+  const oldDirectories = new Set<string>(previous?.managedDirectories ?? []);
+  oldDirectories.delete("index.html");
+  const checked = new Set<string>();
+
+  async function checkDirectory(path: string): Promise<void> {
+    if (path === "." || checked.has(path)) return;
+    await checkDirectory(posix.dirname(path));
+    const info = await inspect(resolve(outDir, path));
+    if (info && !info.isDirectory()) {
+      fail(`Expected directory '${path}'; refusing to overwrite consumer output.`);
+    }
+    if (info && plan.directories.has(path) && !oldDirectories.has(path) && !oldFiles.has(path)) {
+      fail(`copy.to '${path}' already exists; refusing to overwrite consumer output.`);
+    }
+    checked.add(path);
+  }
+
+  for (const path of new Set([...oldFiles, ...plan.files])) {
+    await checkDirectory(posix.dirname(path));
+    const info = await inspect(resolve(outDir, path));
+    if (!info) continue;
+    if (info.isDirectory() && oldFiles.has(path)) {
+      fail(`Cannot safely replace '${path}': previous manifest lacks individual file ownership. Rebuild from clean consumer output.`);
+    }
+    if (!oldFiles.has(path) || !info.isFile()) {
+      fail(`Output '${path}' is not a recorded template file; refusing to overwrite consumer output.`);
+    }
+  }
+
+  for (const path of [...oldDirectories, ...plan.directories]) await checkDirectory(path);
+
+  // Never recursively delete a directory in a shared build. A consumer can
+  // add files anywhere between runs, including underneath an old copy root.
+  for (const path of oldFiles) await rm(resolve(outDir, path), { force: true });
+  for (const path of [...oldDirectories].sort().reverse()) {
+    if (plan.directories.has(path)) continue;
+    try {
+      await rmdir(resolve(outDir, path));
+    } catch (error) {
+      if (!isNodeError(error) || !["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code ?? "")) throw error;
+    }
   }
 }
 
@@ -378,20 +418,6 @@ function resolveManagedOutputPath(root: string, candidate: string, label: string
     absolutePath,
     relativePath: relativePath.split(sep).join("/"),
   };
-}
-
-function isSameOrNestedPath(candidate: string, managedPath: string): boolean {
-  return candidate === managedPath || candidate.startsWith(`${managedPath}/`);
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await lstat(path);
-    return true;
-  } catch (error) {
-    if (isNodeError(error) && error.code === "ENOENT") return false;
-    throw error;
-  }
 }
 
 function renderAgentManifest(config: any, mode: "augment" | "full") {

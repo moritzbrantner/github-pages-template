@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -251,4 +251,131 @@ test("augment mode refuses to overwrite consumer-owned copy destinations", async
     },
   );
   assert.equal(await readFile(join(out, "evidence/runtime.json"), "utf8"), "consumer\n");
+});
+
+async function augmentFixture() {
+  const root = await mkdtemp(join(tmpdir(), "pages-template-preserve-"));
+  const out = join(root, "dist");
+  const configPath = join(root, "pages.config.json");
+  await mkdir(out);
+  const build = async (copy: { from: string; to: string }[] = []) => {
+    await writeFile(configPath, JSON.stringify({ ...config(), copy }));
+    return execFileAsync(process.execPath, [cli, "build", "--config", configPath, "--out", out, "--augment"]);
+  };
+  return { root, out, build };
+}
+
+test("augment checks shared routes and assets before writing any output", async () => {
+  for (const path of ["stats/index.html", "assets/site.css", "agent.json"]) {
+    const { out, build } = await augmentFixture();
+    await mkdir(resolve(out, path, ".."), { recursive: true });
+    await writeFile(join(out, path), "application");
+    await assert.rejects(build(), /refusing to overwrite consumer output/);
+    assert.equal(await readFile(join(out, path), "utf8"), "application");
+    await assert.rejects(readFile(join(out, "project-pages.json")), { code: "ENOENT" });
+  }
+});
+
+test("rebuilding and removing a directory copy preserves consumer additions", async () => {
+  const { root, out, build } = await augmentFixture();
+  const copy = [{ from: "reports", to: "data" }];
+  await mkdir(join(root, "reports/nested"), { recursive: true });
+  await writeFile(join(root, "reports/nested/old.json"), "old");
+  await build(copy);
+  await writeFile(join(out, "data/nested/application.json"), "application");
+  await writeFile(join(root, "reports/nested/new.json"), "new");
+  await build(copy);
+  assert.equal(await readFile(join(out, "data/nested/application.json"), "utf8"), "application");
+  assert.equal(await readFile(join(out, "data/nested/new.json"), "utf8"), "new");
+  await build();
+  assert.equal(await readFile(join(out, "data/nested/application.json"), "utf8"), "application");
+  for (const file of ["old.json", "new.json"]) {
+    await assert.rejects(readFile(join(out, "data/nested", file)), { code: "ENOENT" });
+  }
+});
+
+test("a new copy collision inside a previously copied tree leaves the old site intact", async () => {
+  const { root, out, build } = await augmentFixture();
+  const copy = [{ from: "reports", to: "data" }];
+  await mkdir(join(root, "reports"));
+  await writeFile(join(root, "reports/first.txt"), "old");
+  await build(copy);
+  const manifest = await readFile(join(out, "project-pages.json"), "utf8");
+  await writeFile(join(out, "data/app.txt"), "consumer");
+  await writeFile(join(root, "reports/app.txt"), "incoming");
+  await writeFile(join(root, "reports/first.txt"), "new");
+  await assert.rejects(build(copy), /refusing to overwrite consumer output/);
+  assert.equal(await readFile(join(out, "data/app.txt"), "utf8"), "consumer");
+  assert.equal(await readFile(join(out, "data/first.txt"), "utf8"), "old");
+  assert.equal(await readFile(join(out, "project-pages.json"), "utf8"), manifest);
+});
+
+test("augment rejects conflicting planned paths before removing previous output", async () => {
+  const { root, out, build } = await augmentFixture();
+  await writeFile(join(root, "data.txt"), "retained");
+  await build([{ from: "data.txt", to: "previous.txt" }]);
+  for (const destinations of [["stats"], ["stats/index.html/sub"], ["data", "./data"], ["data/x", "data"]]) {
+    const copy = destinations.map((to) => ({ from: "data.txt", to }));
+    await assert.rejects(build(copy), /conflicts with/);
+    assert.equal(await readFile(join(out, "previous.txt"), "utf8"), "retained");
+  }
+});
+
+test("augment refuses an old directory-only record without deleting its contents", async () => {
+  const { out, build } = await augmentFixture();
+  await build();
+  const path = join(out, "project-pages.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  delete manifest.managedDirectories;
+  manifest.managedPaths.push("reports");
+  await writeFile(path, JSON.stringify(manifest));
+  await mkdir(join(out, "reports"));
+  await writeFile(join(out, "reports/app.txt"), "consumer");
+  await assert.rejects(build(), /lacks individual file ownership/);
+  assert.equal(await readFile(join(out, "reports/app.txt"), "utf8"), "consumer");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), manifest);
+});
+
+test("a legacy manifest never claims routes added in later versions", async () => {
+  const { out, build } = await augmentFixture();
+  const legacy = { schemaVersion: 1, generatedFrom: "example/fixture", config: config() };
+  await writeFile(join(out, "project-pages.json"), JSON.stringify(legacy));
+  await writeFile(join(out, "agent.json"), "consumer");
+  await assert.rejects(build(), /refusing to overwrite consumer output/);
+  assert.equal(await readFile(join(out, "agent.json"), "utf8"), "consumer");
+});
+
+test("a different project cannot reuse an existing ownership manifest", async () => {
+  const { out, build } = await augmentFixture();
+  await build();
+  const path = join(out, "project-pages.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.generatedFrom = manifest.config.project.repository = "other/project";
+  await writeFile(path, JSON.stringify(manifest));
+  await assert.rejects(build(), /not template output for this repository/);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), manifest);
+});
+
+test("augment never follows a linked destination directory", async () => {
+  const { root, out, build } = await augmentFixture();
+  await mkdir(join(root, "application"));
+  await symlink(join(root, "application"), join(out, "stats"), "junction");
+  await assert.rejects(build(), /refusing to overwrite consumer output/);
+  await assert.rejects(readFile(join(root, "application/index.html")), { code: "ENOENT" });
+});
+
+test("build refuses to delete its own copy input before reading it", async () => {
+  const { root, out, build } = await augmentFixture();
+  await writeFile(join(root, "first.txt"), "keep");
+  await build([{ from: "first.txt", to: "first.txt" }]);
+  const manifest = await readFile(join(out, "project-pages.json"), "utf8");
+  const copy = [{ from: "dist/first.txt", to: "second.txt" }];
+  await assert.rejects(build(copy), /cleanup would remove/);
+  const configPath = join(root, "pages.config.json");
+  await assert.rejects(
+    execFileAsync(process.execPath, [cli, "build", "--config", configPath, "--out", out]),
+    /cleanup would remove/,
+  );
+  assert.equal(await readFile(join(out, "project-pages.json"), "utf8"), manifest);
+  assert.equal(await readFile(join(out, "first.txt"), "utf8"), "keep");
 });

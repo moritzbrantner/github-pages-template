@@ -1,3 +1,4 @@
+import { readPackReport } from "./pack-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -23,9 +24,7 @@ const output = execFileSync(
     env: { ...process.env, npm_config_loglevel: "error" },
   },
 );
-const [packed] = JSON.parse(output);
-assert.ok(packed, "npm pack did not report a package");
-assert.equal(packed.name, packageJson.name);
+const packed = readPackReport(output, packageJson.name);
 assert.equal(packed.version, packageJson.version);
 
 const files = new Set((packed.files ?? []).map((file) => file.path));
