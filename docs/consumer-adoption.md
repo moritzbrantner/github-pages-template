@@ -65,7 +65,9 @@ A consuming application may use those helpers when it wants its own Pages-owned 
 Augment mode treats the consumer build directory as shared output, not as a directory the template may clean wholesale.
 
 - The consumer keeps ownership of its existing `index.html` and unrelated assets.
-- The template records every path it owns in `project-pages.json` and removes only those recorded paths before the next augment build. Removing a configured copy therefore cannot leave stale template-owned output behind.
+- The template checks generated routes, shared assets and configured copies before cleanup. It records individual files in `project-pages.json` under `managedPaths`. Copied directories appear separately in `managedDirectories`. Cleanup removes stale files and only removes directories that are empty. A new consumer file inside a copied tree survives subsequent builds.
+- Supply regular files or directories for copies. The generator rejects symbolic links in copied trees or output paths and refuses manifests belonging to another repository.
+- Older manifests that record a whole copied directory without naming its files cannot establish ownership of its contents. If that directory still exists, rebuild the consumer site in a fresh output directory and run `--augment` there. Keep any application files from the previous directory.
 - A configured `copy.to` path must stay inside the selected output directory.
 - If a `copy.to` target already exists and was not recorded as template-owned by the previous build, generation fails instead of overwriting consumer output.
 
