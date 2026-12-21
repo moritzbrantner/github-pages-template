@@ -1,3 +1,4 @@
+import { readPackReport } from "./pack-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -19,9 +20,8 @@ try {
       env: { ...process.env, npm_config_loglevel: "error" },
     },
   );
-  const [packed] = JSON.parse(packOutput);
+  const packed = readPackReport(packOutput, packageJson.name);
   assert.ok(packed?.filename, "npm pack did not create a tarball");
-  assert.equal(packed.name, packageJson.name);
   assert.equal(packed.version, packageJson.version);
 
   const tarball = join(tempRoot, packed.filename);
