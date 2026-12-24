@@ -1,8 +1,13 @@
 import {
   acceptCodingToolingAnalysisMessage,
   buildEvidenceDiagnostics,
+  isRateLimitError,
+  isReusableAnalysis,
+  markSavedCopyStale,
   readJsonEvidenceResponse,
+  readSavedAnalysis,
   reconcileProjectEvidenceFreshness,
+  saveAnalysis,
 } from "./evidence-source.js";
 import type {
   EvidenceAccomplishment,
@@ -39,19 +44,24 @@ const config = window.__PROJECT_PAGES_CONFIG__;
 const page = document.body.dataset.page;
 let preferenceController: ReturnType<typeof installSitePreferences> | null = null;
 let renderedResults: EvidenceResult[] = [];
+let evidenceLoaded = false;
+let rateLimitReset: Date | null = null;
 
 if (config) {
   preferenceController = installSitePreferences(config, {
     onChange({ effective }) {
       applyPageLocalization(effective[LOCALE_SETTING_ID]);
       syncLanguageFlag(effective[LOCALE_SETTING_ID]);
-      if (renderedResults.length > 0) rerenderEvidence();
+      if (evidenceLoaded) rerenderEvidence();
     },
   });
   applyPageLocalization(preferenceController.current()[LOCALE_SETTING_ID]);
 }
 
 if (config && (page === "stats" || page === "evidence")) {
+  document
+    .querySelector<HTMLButtonElement>("#evidence-retry")
+    ?.addEventListener("click", () => void retryEvidence());
   void loadEvidence();
 }
 
@@ -87,44 +97,132 @@ function syncLanguageFlag(locale: string): void {
   flag.textContent = option?.dataset.flag ?? "🌐";
 }
 
-async function loadEvidence(): Promise<void> {
-  const sources = await Promise.all((config?.evidenceSources ?? []).map(readSource));
+async function loadEvidence(forceLive = false): Promise<void> {
+  const sources = await Promise.all(
+    (config?.evidenceSources ?? []).map((source) => readSource(source, forceLive)),
+  );
   if (!config) return;
+  rateLimitReset = sources.some((result) => isRateLimitError(result.error))
+    ? await readRateLimitReset()
+    : null;
+  evidenceLoaded = true;
   renderedResults = reconcileProjectEvidenceFreshness(sources, config.project.repository);
   renderCurrentEvidence();
+}
+
+async function retryEvidence(): Promise<void> {
+  const button = document.querySelector<HTMLButtonElement>("#evidence-retry");
+  const status = document.querySelector<HTMLElement>("#stats-status, #evidence-status");
+  // aria-disabled keeps keyboard focus on the button while the request runs.
+  if (!button || button.getAttribute("aria-disabled") === "true") return;
+  button.setAttribute("aria-disabled", "true");
+  if (status) status.textContent = t(page === "stats" ? "stats.loading" : "evidence.loading");
+  try {
+    await loadEvidence(true);
+  } finally {
+    button.removeAttribute("aria-disabled");
+  }
+}
+
+/** GitHub does not count this request against the limit. */
+async function readRateLimitReset(): Promise<Date | null> {
+  try {
+    const response = await fetch("https://api.github.com/rate_limit", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5_000),
+    });
+    const core = (await response.json())?.resources?.core;
+    return core?.remaining === 0 && Number.isFinite(core.reset)
+      ? new Date(core.reset * 1000)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function rerenderEvidence(): void {
   if (!config) return;
   renderedResults = renderedResults.map((result) => {
     if (!result.payload) return result;
-    const normalized = normalizeSource(result.source, result.payload);
-    return { ...result, state: normalized.state, normalized };
+    return loadedResult(result.source, result.payload, result);
   });
   renderedResults = reconcileProjectEvidenceFreshness(renderedResults, config.project.repository);
   renderCurrentEvidence();
 }
 
 function renderCurrentEvidence(): void {
+  renderNotice(renderedResults);
   if (page === "stats") renderStats(renderedResults);
   if (page === "evidence") renderEvidence(renderedResults);
 }
 
-async function readSource(source: EvidenceSource): Promise<EvidenceResult> {
+async function readSource(source: EvidenceSource, forceLive: boolean): Promise<EvidenceResult> {
   try {
-    const payload =
-      source.kind === "coding-tooling-analysis-v1"
-        ? await readCodingToolingBrowserSource(source)
-        : await fetchJsonSource(source);
-    const normalized = normalizeSource(source, payload);
-    return { source, state: normalized.state, payload, normalized };
+    if (source.kind === "coding-tooling-analysis-v1") {
+      return await readCodingToolingSource(source, forceLive);
+    }
+    return loadedResult(source, await fetchJsonSource(source));
   } catch (error) {
-    return {
-      source,
-      state: "unavailable",
-      error: error instanceof Error ? error.message : String(error),
-    };
+    return { source, state: "unavailable", error: errorMessage(error) };
   }
+}
+
+/**
+ * One live analysis costs about 30 of the 60 anonymous GitHub requests a network gets per hour, so
+ * a recent result is reused across page views and an older one is the fallback when GitHub refuses.
+ */
+async function readCodingToolingSource(
+  source: EvidenceSource,
+  forceLive: boolean,
+): Promise<EvidenceResult> {
+  const repository = new URL(source.url, location.href).searchParams.get("repo") ?? "";
+  const storage = browserStorage();
+  const saved = readSavedAnalysis(storage, repository);
+  if (saved && !forceLive && isReusableAnalysis(saved)) {
+    return loadedResult(source, saved.analysis, { savedAt: saved.savedAt });
+  }
+  try {
+    const analysis = await readCodingToolingBrowserSource(source);
+    saveAnalysis(storage, repository, analysis);
+    return loadedResult(source, analysis);
+  } catch (error) {
+    if (!saved) throw error;
+    return loadedResult(source, saved.analysis, {
+      savedAt: saved.savedAt,
+      fallback: true,
+      error: errorMessage(error),
+    });
+  }
+}
+
+function loadedResult(
+  source: EvidenceSource,
+  payload: any,
+  origin: Pick<EvidenceResult, "savedAt" | "fallback" | "error"> = {},
+): EvidenceResult {
+  const loaded = normalizeSource(source, payload);
+  const normalized = origin.fallback ? markSavedCopyStale(loaded) : loaded;
+  return {
+    source,
+    state: normalized.state,
+    payload,
+    normalized,
+    ...(origin.savedAt ? { savedAt: origin.savedAt } : {}),
+    ...(origin.fallback ? { fallback: true } : {}),
+    ...(origin.error ? { error: origin.error } : {}),
+  };
+}
+
+function browserStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function fetchJsonSource(source: EvidenceSource): Promise<any> {
@@ -298,6 +396,54 @@ function normalizeCodingTooling(payload: any): NormalizedEvidence {
   };
 }
 
+/** Says why data is missing or old, and offers the actions that still work. */
+function renderNotice(results: EvidenceResult[]): void {
+  const notice = document.querySelector<HTMLElement>("#evidence-notice");
+  const title = document.querySelector<HTMLElement>("#evidence-notice-title");
+  const detail = document.querySelector<HTMLElement>("#evidence-notice-detail");
+  if (!notice || !title || !detail) return;
+
+  const failed = results.filter((result) => result.error);
+  const saved = results.find((result) => result.savedAt);
+  notice.hidden = failed.length === 0 && !saved;
+  if (notice.hidden) return;
+  notice.dataset.kind = failed.length > 0 ? "problem" : "saved";
+
+  const time = saved?.savedAt ? formatDateTime(new Date(saved.savedAt)) : "";
+  if (failed.length === 0) {
+    title.textContent = t("notice.saved.title", { time });
+    detail.textContent = t("notice.saved.detail");
+    return;
+  }
+
+  const rateLimited = failed.some((result) => isRateLimitError(result.error));
+  title.textContent = rateLimited
+    ? t("notice.rateLimit.title")
+    : t("notice.failed.title", {
+        sources: new Intl.ListFormat(currentLocale()).format(
+          failed.map((result) => result.source.label),
+        ),
+      });
+  const sentences: string[] = [];
+  if (rateLimited) sentences.push(t("notice.rateLimit.detail"));
+  if (failed.some((result) => result.fallback)) {
+    sentences.push(t("notice.fallback.detail", { time }));
+  }
+  sentences.push(
+    rateLimited && rateLimitReset
+      ? t("notice.rateLimit.reset", { time: formatDateTime(rateLimitReset) })
+      : t("notice.retry.detail"),
+  );
+  detail.textContent = sentences.join(" ");
+}
+
+function formatDateTime(date: Date): string {
+  return new Intl.DateTimeFormat(currentLocale(), {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
+}
+
 function renderStats(results: EvidenceResult[]): void {
   const table = document.querySelector<HTMLElement>("#stats-table");
   const status = document.querySelector<HTMLElement>("#stats-status");
@@ -321,14 +467,23 @@ function renderStats(results: EvidenceResult[]): void {
   }, []);
 
   table.replaceChildren(...rows.map(metricRow));
+  hideEmptyTable(table);
   delete status.dataset.i18n;
-  status.textContent = t(
-    results.length === 1 ? "stats.status.oneSource" : "stats.status.manySources",
-    {
-      measurements: formatNumber(rows.length),
-      sources: formatNumber(results.length),
-    },
+  const loaded = results.filter((result) => result.normalized);
+  const measurements = loaded.reduce(
+    (total, result) => total + (result.normalized?.metrics.length ?? 0),
+    0,
   );
+  if (results.length === 0) {
+    status.textContent = t("stats.status.notConfigured");
+  } else if (loaded.length === 0) {
+    status.textContent = t("stats.status.noneLoaded");
+  } else {
+    status.textContent = t(
+      loaded.length === 1 ? "stats.status.oneSource" : "stats.status.manySources",
+      { measurements: formatNumber(measurements), sources: formatNumber(loaded.length) },
+    );
+  }
 
   const published = results.flatMap((result) =>
     (result.normalized?.accomplishments ?? []).map((item) => ({ ...item, source: result.source })),
@@ -367,9 +522,14 @@ function renderEvidence(results: EvidenceResult[]): void {
 
   const diagnostics = buildEvidenceDiagnostics(results, config.project.repository);
   tableBody.replaceChildren(...diagnostics.map(evidenceRow));
+  hideEmptyTable(tableBody);
 
   const attention = diagnostics.filter((item) => item.diagnostic.code !== "current").length;
   delete status.dataset.i18n;
+  if (diagnostics.length === 0) {
+    status.textContent = t("evidence.status.notConfigured");
+    return;
+  }
   status.textContent = attention
     ? t("evidence.status.attention", {
         attention: formatNumber(attention),
@@ -402,7 +562,34 @@ function evidenceRow(item: EvidenceDiagnosticRow): HTMLTableRowElement {
     revisionCell(item.currentRevision),
     diagnosticCell(item.diagnostic),
   );
+  return labelCells(row, [
+    "evidence.table.source",
+    "evidence.table.repository",
+    "evidence.table.producer",
+    "evidence.table.state",
+    "evidence.table.generated",
+    "evidence.table.evidenceRevision",
+    "evidence.table.currentRevision",
+    "evidence.table.diagnostic",
+  ]);
+}
+
+/**
+ * Phones show each row as a block, so every cell carries its column name. That layout removes the
+ * table semantics in some browsers, so the roles are stated.
+ */
+function labelCells(row: HTMLTableRowElement, columnKeys: string[]): HTMLTableRowElement {
+  row.setAttribute("role", "row");
+  for (const [index, item] of [...row.cells].entries()) {
+    item.dataset.label = t(columnKeys[index] ?? "");
+    item.setAttribute("role", index === 0 ? "rowheader" : "cell");
+  }
   return row;
+}
+
+function hideEmptyTable(body: HTMLElement): void {
+  const wrapper = body.closest<HTMLElement>(".table-scroll");
+  if (wrapper) wrapper.hidden = body.childElementCount === 0;
 }
 
 function metricRow(metric: EvidenceMetric & { source: EvidenceSource }): HTMLTableRowElement {
@@ -416,7 +603,12 @@ function metricRow(metric: EvidenceMetric & { source: EvidenceSource }): HTMLTab
   const sourceCell = document.createElement("td");
   sourceCell.append(sourceLink);
   row.append(labelCell, cell(metric.value), metricStateCell(metric), sourceCell);
-  return row;
+  return labelCells(row, [
+    "stats.table.metric",
+    "stats.table.value",
+    "stats.table.state",
+    "stats.table.source",
+  ]);
 }
 
 function metricStateCell(metric: EvidenceMetric & { source: EvidenceSource }): HTMLTableCellElement {

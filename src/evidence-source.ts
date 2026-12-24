@@ -40,6 +40,10 @@ export type EvidenceResult = {
   payload?: any;
   normalized?: NormalizedEvidence;
   error?: string;
+  /** When this browser received the payload, if it came from storage. */
+  savedAt?: string;
+  /** The live request failed, so the payload is an older saved copy. */
+  fallback?: boolean;
 };
 
 export type EvidenceDiagnostic = {
@@ -92,6 +96,89 @@ export function acceptCodingToolingAnalysisMessage(
     return { error: "coding-tooling analysis is missing an exact repository revision" };
   }
   return { analysis: data.analysis };
+}
+
+/** How long a saved analysis is shown before the page asks GitHub again. */
+export const SAVED_ANALYSIS_REUSE_MS = 60 * 60 * 1000;
+
+const SAVED_ANALYSIS_PREFIX = "moritzbrantner.project-pages.analysis.v1:";
+
+export type SavedAnalysis = { analysis: any; savedAt: string };
+
+/**
+ * Keeps the fields the pages render. A result in which GitHub refused some of the requests is not
+ * saved, because its gaps would otherwise be repeated until the copy expires.
+ */
+export function saveAnalysis(
+  storage: Pick<Storage, "setItem"> | null | undefined,
+  repository: string,
+  analysis: any,
+  now: Date = new Date(),
+): void {
+  if (/github-http-(?:403|429)|request-failed/.test(JSON.stringify(analysis?.kpis ?? {}))) return;
+  const saved: SavedAnalysis = {
+    savedAt: now.toISOString(),
+    analysis: {
+      schemaVersion: analysis.schemaVersion,
+      generatedAt: analysis.generatedAt,
+      repository: {
+        fullName: analysis.repository.fullName,
+        revision: analysis.repository.revision,
+      },
+      kpis: analysis.kpis,
+    },
+  };
+  try {
+    storage?.setItem(`${SAVED_ANALYSIS_PREFIX}${repository}`, JSON.stringify(saved));
+  } catch {
+    // Storage can be full or blocked. The page then reads live data every time.
+  }
+}
+
+export function readSavedAnalysis(
+  storage: Pick<Storage, "getItem"> | null | undefined,
+  repository: string,
+): SavedAnalysis | null {
+  try {
+    const saved = JSON.parse(
+      storage?.getItem(`${SAVED_ANALYSIS_PREFIX}${repository}`) ?? "null",
+    );
+    const revision = saved?.analysis?.repository?.revision;
+    if (
+      saved?.analysis?.schemaVersion !== 1 ||
+      saved.analysis.repository?.fullName !== repository ||
+      typeof revision !== "string" ||
+      !revision.trim() ||
+      typeof saved.savedAt !== "string" ||
+      Number.isNaN(Date.parse(saved.savedAt))
+    ) {
+      return null;
+    }
+    return { analysis: saved.analysis, savedAt: saved.savedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function isReusableAnalysis(saved: SavedAnalysis, now: Date = new Date()): boolean {
+  const age = now.getTime() - Date.parse(saved.savedAt);
+  return age >= 0 && age < SAVED_ANALYSIS_REUSE_MS;
+}
+
+export function isRateLimitError(message: string | undefined): boolean {
+  return /rate limit|HTTP 429/i.test(message ?? "");
+}
+
+/** A saved copy shown after a failed request must never read as current evidence. */
+export function markSavedCopyStale(normalized: NormalizedEvidence): NormalizedEvidence {
+  return {
+    ...normalized,
+    state: "incomplete · stale",
+    metrics: normalized.metrics.map((metric) => ({
+      ...metric,
+      state: stateKey(metric.state) === "unavailable" ? "unavailable" : "stale",
+    })),
+  };
 }
 
 export async function readJsonEvidenceResponse(
@@ -218,6 +305,12 @@ function diagnoseResult({
 }): EvidenceDiagnostic {
   if (!normalized) {
     const message = result?.error || "Evidence source could not be loaded.";
+    if (isRateLimitError(message)) {
+      return {
+        code: "rate-limited",
+        message: "Too many requests came from this network in the last hour, so this one was refused.",
+      };
+    }
     const code = message.includes("repository does not match")
       ? "repository-identity-mismatch"
       : message.includes("schema") || message.includes("malformed")
@@ -226,6 +319,13 @@ function diagnoseResult({
           ? "missing-revision"
           : "source-unavailable";
     return { code, message };
+  }
+
+  if (result.fallback) {
+    return {
+      code: "saved-copy",
+      message: "The live request failed. This is the last result saved in this browser.",
+    };
   }
 
   if (source.kind === "project-evidence-v1") {
@@ -278,6 +378,7 @@ function findCurrentRepositoryRevision(
   return results.find(
     (result) =>
       result?.source?.kind === "coding-tooling-analysis-v1" &&
+      !result.fallback &&
       sourceRepository(result.source) === expectedRepository &&
       result?.normalized?.repository === expectedRepository &&
       typeof result?.normalized?.revision === "string" &&
