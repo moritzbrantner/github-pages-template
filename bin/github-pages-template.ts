@@ -102,6 +102,13 @@ function validateConfig(config: any): void {
   if (!config?.project?.name) fail("project.name is required.");
   if (!config?.project?.repository) fail("project.repository is required.");
   if (!config?.project?.basePath?.startsWith("/")) fail("project.basePath must start with '/'.");
+  const { icon, image } = config.project;
+  if (icon != null && (typeof icon !== "string" || !icon.trim())) {
+    fail("project.icon must be a path or URL when configured.");
+  }
+  if (image != null && (typeof image !== "string" || !/^https:\/\/\S+$/.test(image))) {
+    fail("project.image must be an absolute https URL, because link previews do not resolve paths.");
+  }
   for (const source of config.evidenceSources ?? []) {
     if (!source?.id || !source?.label || !source?.kind || !source?.url) {
       fail("Each evidence source requires id, label, kind, and url.");
@@ -533,6 +540,16 @@ function renderPage(config: any, page: string): string {
       : page === "preferences"
         ? renderPreferencesPage(config, locale)
         : renderEvidenceSurface(config, page, locale);
+  const description =
+    page === "overview"
+      ? (project.description ?? `Stats and evidence for ${project.name}`)
+      : translate(
+          config,
+          locale,
+          page === "preferences" ? "preferences.pageDescription" : `${page}.description`,
+          { project: project.name },
+        );
+  const image = project.image ?? `https://opengraph.githubassets.com/1/${project.repository}`;
   const configJson = JSON.stringify(config).replaceAll("<", "\\u003c");
   const t = (key: string) => escapeHtml(translate(config, locale, key));
   return `<!doctype html>
@@ -542,7 +559,14 @@ function renderPage(config: any, page: string): string {
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <title>${escapeHtml(title)}</title>
-    <meta name="description" content="${escapeHtml(project.description ?? "Project evidence and documentation")}" />
+    <meta name="description" content="${escapeHtml(description)}" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="${escapeHtml(project.name)}" />
+    <meta property="og:title" content="${escapeHtml(title)}" />
+    <meta property="og:description" content="${escapeHtml(description)}" />
+    <meta property="og:image" content="${escapeHtml(image)}" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="${escapeHtml(project.icon ?? letterIcon(project.name))}" />
     <link rel="alternate" type="application/json" href="${project.basePath}agent.json" title="Agent discovery manifest" />
     <script>${renderPreferenceBootstrap(config)}</script>
     <link rel="stylesheet" href="${project.basePath}assets/site.css" />
@@ -576,6 +600,13 @@ function renderPage(config: any, page: string): string {
     <script type="module" src="${project.basePath}assets/site-runtime.js"></script>
   </body>
 </html>\n`;
+}
+
+/** Inline, so an augment build cannot collide with an icon file the consumer already has. */
+function letterIcon(name: string): string {
+  const letter = (/[\p{L}\p{N}]/u.exec(name)?.[0] ?? "•").toUpperCase();
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#37517a"/><text x="16" y="23" text-anchor="middle" font-family="sans-serif" font-size="20" font-weight="700" fill="#fff">${letter}</text></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
 function renderPreferenceBootstrap(config: any): string {
@@ -704,6 +735,7 @@ function renderOverview(config: any, locale: string): string {
   const repositories = config.relatedRepositories ?? [];
   return `<section class="overview-actions" aria-labelledby="overview-title">
         <h1 id="overview-title" class="visually-hidden">${escapeHtml(project.name)}</h1>
+        ${project.description ? `<p class="overview-description">${escapeHtml(project.description)}</p>` : ""}
         <nav class="overview-links" aria-label="${t("nav.project")}" data-i18n-aria-label="nav.project">
           <a href="${project.basePath}stats/" data-i18n="nav.stats">${t("nav.stats")}</a>
           <a href="${project.basePath}evidence/" data-i18n="nav.evidence">${t("nav.evidence")}</a>
@@ -726,13 +758,14 @@ function renderRelatedRepositories(repositories: string[], t: (key: string) => s
 
 function renderEvidenceSurface(config: any, page: string, locale: string): string {
   const t = (key: string) => escapeHtml(translate(config, locale, key));
+  const notice = `<div id="evidence-notice" class="evidence-notice" hidden><div role="status"><strong id="evidence-notice-title"></strong><p id="evidence-notice-detail"></p></div><div class="evidence-notice__actions"><button type="button" id="evidence-retry" data-i18n="notice.retry">${t("notice.retry")}</button><a href="https://github.com/${escapeHtml(config.project.repository)}" data-i18n="notice.repository">${t("notice.repository")}</a></div></div>`;
   if (page === "stats") {
     return `<section class="page-heading"><h1 data-i18n="stats.title">${t("stats.title")}</h1></section>
-      <section class="content-section" aria-labelledby="stats-title"><h2 id="stats-title" data-i18n="stats.currentTitle">${t("stats.currentTitle")}</h2><div id="stats-status" class="status-line" aria-live="polite" data-i18n="stats.loading">${t("stats.loading")}</div><div class="table-scroll"><table><thead><tr><th scope="col" data-i18n="stats.table.metric">${t("stats.table.metric")}</th><th scope="col" data-i18n="stats.table.value">${t("stats.table.value")}</th><th scope="col" data-i18n="stats.table.state">${t("stats.table.state")}</th><th scope="col" data-i18n="stats.table.source">${t("stats.table.source")}</th></tr></thead><tbody id="stats-table"></tbody></table></div></section>
+      <section class="content-section" aria-labelledby="stats-title"><h2 id="stats-title" data-i18n="stats.currentTitle">${t("stats.currentTitle")}</h2><div id="stats-status" class="status-line" aria-live="polite" data-i18n="stats.loading">${t("stats.loading")}</div>${notice}<div class="table-scroll"><table role="table"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader" data-i18n="stats.table.metric">${t("stats.table.metric")}</th><th scope="col" role="columnheader" data-i18n="stats.table.value">${t("stats.table.value")}</th><th scope="col" role="columnheader" data-i18n="stats.table.state">${t("stats.table.state")}</th><th scope="col" role="columnheader" data-i18n="stats.table.source">${t("stats.table.source")}</th></tr></thead><tbody role="rowgroup" id="stats-table"></tbody></table></div></section>
       <section class="content-section" aria-labelledby="accomplishments-title"><h2 id="accomplishments-title" data-i18n="stats.accomplishmentsTitle">${t("stats.accomplishmentsTitle")}</h2><div id="accomplishments"></div></section>`;
   }
   return `<section class="page-heading"><h1 data-i18n="evidence.title">${t("evidence.title")}</h1></section>
-      <section class="content-section"><div id="evidence-status" class="status-line" aria-live="polite" data-i18n="evidence.loading">${t("evidence.loading")}</div><div class="table-scroll"><table><thead><tr><th scope="col" data-i18n="evidence.table.source">${t("evidence.table.source")}</th><th scope="col" data-i18n="evidence.table.repository">${t("evidence.table.repository")}</th><th scope="col" data-i18n="evidence.table.producer">${t("evidence.table.producer")}</th><th scope="col" data-i18n="evidence.table.state">${t("evidence.table.state")}</th><th scope="col" data-i18n="evidence.table.generated">${t("evidence.table.generated")}</th><th scope="col" data-i18n="evidence.table.evidenceRevision">${t("evidence.table.evidenceRevision")}</th><th scope="col" data-i18n="evidence.table.currentRevision">${t("evidence.table.currentRevision")}</th><th scope="col" data-i18n="evidence.table.diagnostic">${t("evidence.table.diagnostic")}</th></tr></thead><tbody id="evidence-table"></tbody></table></div></section>`;
+      <section class="content-section"><div id="evidence-status" class="status-line" aria-live="polite" data-i18n="evidence.loading">${t("evidence.loading")}</div>${notice}<div class="table-scroll"><table role="table"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader" data-i18n="evidence.table.source">${t("evidence.table.source")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.repository">${t("evidence.table.repository")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.producer">${t("evidence.table.producer")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.state">${t("evidence.table.state")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.generated">${t("evidence.table.generated")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.evidenceRevision">${t("evidence.table.evidenceRevision")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.currentRevision">${t("evidence.table.currentRevision")}</th><th scope="col" role="columnheader" data-i18n="evidence.table.diagnostic">${t("evidence.table.diagnostic")}</th></tr></thead><tbody role="rowgroup" id="evidence-table"></tbody></table></div></section>`;
 }
 
 function icon(name: string): string {

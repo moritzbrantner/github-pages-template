@@ -126,6 +126,8 @@ See [`docs/project-evidence-v1.md`](docs/project-evidence-v1.md) for the produce
 
 `relatedRepositories` is optional. When present, the full-mode overview renders the repositories as a compact link list and exposes the same GitHub URLs in `agent.json`; augment mode continues to leave the consumer-owned homepage untouched.
 
+`project.icon` and `project.image` are optional. `icon` is the path or URL of the favicon; without it, pages use the first letter of the project name. `image` is the absolute https URL of the picture shown when a page is shared; without it, pages use GitHub's card for the repository.
+
 ## Agent discovery
 
 Every generated site publishes `agent.json` at the project root and advertises it from generated HTML with a machine-readable alternate link. The manifest is static, requires no JavaScript to discover, and identifies the repository, base path, standard template routes, configured project routes, the project-pages manifest, and configured evidence sources.
@@ -156,6 +158,8 @@ The renderer is fail-closed:
 - stale or incomplete evidence is not presented as current;
 - separate evidence families are not collapsed into a synthetic quality score;
 - accomplishments are displayed only when a producer publishes them explicitly.
+
+A `coding-tooling-analysis-v1` source runs in the visitor's browser and costs about 30 of the 60 anonymous requests GitHub allows per hour. The pages therefore save the result in the browser and reuse it for an hour, with the time of the last check and a button to check again. When the live request fails, an older saved result is shown as stale. Without one, the page says what failed, when to try again, and links to the repository.
 
 ## Releases
 

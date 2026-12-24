@@ -99,6 +99,34 @@ test("build creates human pages plus project and agent discovery manifests", asy
   );
 });
 
+test("pages carry an icon and link preview tags, with project overrides", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pages-template-head-"));
+  const configPath = join(root, "pages.config.json");
+  const out = join(root, "dist");
+  const build = async (project = {}) => {
+    const value = config();
+    Object.assign(value.project, project);
+    await writeFile(configPath, JSON.stringify(value));
+    await execFileAsync(process.execPath, [cli, "build", "--config", configPath, "--out", out]);
+    return readFile(join(out, "stats/index.html"), "utf8");
+  };
+
+  const standard = await build();
+  assert.match(standard, /<link rel="icon" href="data:image\/svg\+xml,/);
+  assert.match(standard, /property="og:title" content="Stats · Fixture"/);
+  assert.match(standard, /property="og:description" content="Current measurements for Fixture,/);
+  assert.match(
+    standard,
+    /property="og:image" content="https:\/\/opengraph\.githubassets\.com\/1\/example\/fixture"/,
+  );
+
+  const custom = await build({ icon: "/fixture/icon.svg", image: "https://example.com/card.png" });
+  assert.match(custom, /<link rel="icon" href="\/fixture\/icon\.svg"/);
+  assert.match(custom, /property="og:image" content="https:\/\/example\.com\/card\.png"/);
+
+  await assert.rejects(build({ image: "/card.png" }), /project\.image must be an absolute https URL/);
+});
+
 test("augment mode preserves an existing project index", async () => {
   const root = await mkdtemp(join(tmpdir(), "pages-template-augment-"));
   const configPath = join(root, "pages.config.json");
